@@ -1,0 +1,8 @@
+#datas
+f1_data.xlsx
+Dashboard.pbix
+
+#cache
+__pycache__/
+cache_fastf1/
+
