@@ -1,19 +1,16 @@
-
 import logging
-import unicodedata
 from dataclasses import dataclass
-from typing import Optional
- 
+
 log = logging.getLogger("f1")
- 
- 
+
+
 @dataclass(frozen=True)
 class Track:
-    name: str
-    power_index: Optional[int] = None
-    street: Optional[bool] = None
-    night: Optional[bool] = None
- 
+    circuit_id: str
+    power_index: int | None = None
+    street: bool | None = None
+    night: bool | None = None
+
     @property
     def power_class(self) -> str:
         if self.power_index is None:
@@ -23,64 +20,50 @@ class Track:
         if self.power_index <= 2:
             return "downforce"
         return "mixed"
- 
- 
-TRACKS = {t.name: t for t in [
-    Track("sakhir", 3, False, True),
-    Track("jeddah", 4, True, True),
-    Track("melbourne", 3, True, False),
-    Track("suzuka", 3, False, False),
-    Track("shanghai", 3, False, False),
-    Track("miami", 3, True, False),
-    Track("imola", 3, False, False),
-    Track("monaco", 1, True, False),
-    Track("montreal", 4, True, False),
-    Track("barcelona", 2, False, False),
-    Track("madrid", 3, True, False),
-    Track("spielberg", 3, False, False),
-    Track("silverstone", 3, False, False),
-    Track("budapest", 1, False, False),
-    Track("spa-francorchamps", 4, False, False),
-    Track("zandvoort", 2, False, False),
-    Track("monza", 5, False, False),
+
+
+# Keyed by the API circuit id, which is stable, unlike city names.
+TRACKS = {t.circuit_id: t for t in [
+    Track("albert_park", 3, True, False),
+    Track("americas", 3, False, False),
+    Track("bahrain", 3, False, True),
     Track("baku", 5, True, False),
-    Track("marina bay", 1, True, True),
-    Track("austin", 3, False, False),
-    Track("mexico city", 4, False, False),
-    Track("sao paulo", 3, False, False),
-    Track("las vegas", 5, True, True),
-    Track("lusail", 3, False, True),
-    Track("yas island", 3, False, True),
+    Track("catalunya", 2, False, False),
+    Track("hungaroring", 1, False, False),
+    Track("imola", 3, False, False),
+    Track("interlagos", 3, False, False),
+    Track("istanbul", 3, False, False),
+    Track("jeddah", 4, True, True),
+    Track("losail", 3, False, True),
+    Track("madring", 3, True, False),
+    Track("marina_bay", 1, True, True),
+    Track("miami", 3, True, False),
+    Track("monaco", 1, True, False),
+    Track("monza", 5, False, False),
+    Track("portimao", 3, False, False),
+    Track("red_bull_ring", 3, False, False),
+    Track("ricard", 3, False, False),
+    Track("rodriguez", 4, False, False),
+    Track("sepang", 4, False, False),
+    Track("shanghai", 3, False, False),
+    Track("silverstone", 3, False, False),
+    Track("sochi", 3, True, False),
+    Track("spa", 4, False, False),
+    Track("suzuka", 3, False, False),
+    Track("vegas", 5, True, True),
+    Track("villeneuve", 4, True, False),
+    Track("yas_marina", 3, False, True),
+    Track("zandvoort", 2, False, False),
 ]}
- 
-ALIASES = {
-    "singapore": "marina bay",
-    "yas marina": "yas island",
-    "abu dhabi": "yas island",
-    "spa": "spa-francorchamps",
-    "miami gardens": "miami",
-    "montmelo": "barcelona",
-    "catalunya": "barcelona",
-    "interlagos": "sao paulo",
-    "austin, texas": "austin",
-}
- 
+
 _warned: set[str] = set()
- 
- 
-def normalize(name: str) -> str:
-    text = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode()
-    return text.strip().lower()
- 
- 
-def get_track(location: str) -> Track:
-    key = normalize(location)
-    key = ALIASES.get(key, key)
-    track = TRACKS.get(key)
+
+
+def get_track(circuit_id: str) -> Track:
+    track = TRACKS.get(circuit_id)
     if track is None:
-        if key not in _warned:
-            log.warning("Unknown track '%s': add it to TRACKS in track.py", location)
-            _warned.add(key)
-        return Track(key)
+        if circuit_id not in _warned:
+            log.warning("Unknown circuit '%s': add it to TRACKS in track.py", circuit_id)
+            _warned.add(circuit_id)
+        return Track(circuit_id)
     return track
- 

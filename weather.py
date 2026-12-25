@@ -1,22 +1,20 @@
-
 from dataclasses import dataclass
-from typing import Optional
- 
+
 import pandas as pd
- 
- 
+
+
 @dataclass
 class Weather:
-    air_temp: Optional[float] = None
-    track_temp: Optional[float] = None
-    humidity: Optional[float] = None
-    pressure: Optional[float] = None
-    wind_speed: Optional[float] = None
-    wind_direction: Optional[float] = None
-    rain: bool = False
- 
+    air_temp: float | None = None
+    track_temp: float | None = None
+    humidity: float | None = None
+    pressure: float | None = None
+    wind_speed: float | None = None
+    wind_direction: float | None = None
+    rain: bool | None = None
+
     @classmethod
-    def load_fastf1_data(cls, weather_df: pd.DataFrame) -> "Weather":
+    def from_fastf1(cls, weather_df: pd.DataFrame | None) -> "Weather":
         if weather_df is None or weather_df.empty:
             return cls()
         return cls(
@@ -28,4 +26,3 @@ class Weather:
             wind_direction=float(weather_df["WindDirection"].mean()),
             rain=bool(weather_df["Rainfall"].any()),
         )
- 

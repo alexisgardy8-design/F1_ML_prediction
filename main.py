@@ -1,68 +1,31 @@
+from __future__ import annotations
 
 import argparse
 import logging
-import time
 from datetime import date
 from pathlib import Path
- 
-import fastf1 as ff1
-import numpy as np
+
 import pandas as pd
-from fastf1.exceptions import RateLimitExceededError
- 
-from race import Race, event_fields
-from driver_result import DriverResult
-from predictor import predict_next_race
- 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+from archive import save_predictions, score_predictions
+from backtest import summarize, walk_forward
+from data_loader import DataError, DataLoader
+from predictor import predict_race
+from race import Race
+
 log = logging.getLogger("f1")
- 
+
 CACHE_DIR = Path("cache_fastf1")
 DEFAULT_OUTPUT = Path("f1_data.xlsx")
-RATE_LIMIT_WAIT_MIN = 61
-WAIT_ON_RATE_LIMIT = True
- 
- 
-def with_rate_limit(fn, *args, **kwargs):
-    while True:
-        try:
-            return fn(*args, **kwargs)
-        except RateLimitExceededError:
-            if not WAIT_ON_RATE_LIMIT:
-                log.error("FastF1 limit reached (500 calls/h). Run again in 1 hour: "
-                          "everything already downloaded is cached.")
-                raise SystemExit(2)
-            log.warning("FastF1 limit reached (500 calls/h). Waiting %d min, then resuming "
-                        "(already downloaded data is cached)...", RATE_LIMIT_WAIT_MIN)
-            time.sleep(RATE_LIMIT_WAIT_MIN * 60)
- 
- 
-def completed_rounds(year: int) -> list[int]:
-    schedule = with_rate_limit(ff1.get_event_schedule, year, include_testing=False)
-    done = schedule[schedule["EventDate"].dt.date < date.today()]
-    return done["RoundNumber"].astype(int).tolist()
- 
- 
-def load_races(years: list[int], rounds: list[int] | None = None) -> list[Race]:
-    races = []
-    for year in years:
-        for rnd in rounds or completed_rounds(year):
-            try:
-                race = with_rate_limit(Race.load_fastf1, year, rnd)
-                races.append(race)
-                log.info("OK  %s", race)
-            except Exception as exc:
-                log.warning("KO  %s R%s : %s", year, rnd, exc)
-    return races
- 
- 
+ARCHIVE = Path("predictions_history.csv")
+N_PAST_SEASONS = 5
+N_BACKTEST_RACES = 24
+
+
 def build_dataset(races: list[Race]) -> pd.DataFrame:
-    if not races:
-        return pd.DataFrame()
-    df = pd.concat([r.to_ml_rows() for r in races], ignore_index=True)
-    return df.sort_values(["year", "round"]).reset_index(drop=True)
- 
- 
+    return pd.concat([r.to_ml_rows() for r in races], ignore_index=True)
+
+
 def build_races_table(races: list[Race]) -> pd.DataFrame:
     return pd.DataFrame([{
         "year": r.year,
@@ -77,106 +40,148 @@ def build_races_table(races: list[Race]) -> pd.DataFrame:
         "winner": r.winner(),
         "rain": r.race_weather.rain,
     } for r in races])
- 
- 
-def next_event(year: int) -> pd.Series | None:
-    schedule = with_rate_limit(ff1.get_event_schedule, year, include_testing=False)
-    future = schedule[schedule["EventDate"].dt.date >= date.today()]
-    return None if future.empty else future.iloc[0]
- 
- 
-def load_upcoming(year: int, races: list[Race]) -> tuple[pd.DataFrame, bool]:
-    ev = next_event(year)
-    if ev is None:
-        raise SystemExit(f"Season {year} is over: nothing to predict.")
-    rnd = int(ev["RoundNumber"])
- 
-    has_quali = False
-    try:
-        q = ff1.get_session(year, rnd, "Q")
-        with_rate_limit(q.load, laps=True, telemetry=False, weather=True, messages=False)
-        has_quali = q.results is not None and not q.results.empty \
-            and q.results["Position"].notna().any()
-    except Exception as exc:
-        log.info("Qualifying for %s not available yet (%s)", ev["EventName"], exc)
- 
-    if has_quali:
-        upcoming = Race.from_qualifying(year, ev, q)
-    else:
-        last = max(races, key=lambda r: (r.year, r.rnd))
-        results = [DriverResult(code=r.code, name=r.name, team=r.team) for r in last.results]
-        upcoming = Race(**event_fields(year, ev), results=results)
- 
-    rows = upcoming.to_ml_rows()
-    for col in ("y_position", "y_podium", "y_win", "y_dnf", "y_points"):
-        rows[col] = np.nan
-    log.info("Race to predict: %s (qualifying %s)", upcoming.gp_name,
-             "available" if has_quali else "not available")
-    return rows, has_quali
- 
- 
+
+
+def split_replay(races: list[Race], year: int, rnd: int) -> tuple[list[Race], Race]:
+    """Isolate a past race and keep only the races that took place before it."""
+    target = next((r for r in races if (r.year, r.rnd) == (year, rnd)), None)
+    if target is None:
+        raise ValueError(f"Race {year} round {rnd} not found among the completed races.")
+    return [r for r in races if (r.year, r.rnd) < (year, rnd)], target
+
+
+def parse_grid(items: list[str]) -> dict[str, int]:
+    grid = {}
+    for item in items:
+        code, _, position = item.partition("=")
+        if not code or not position.isdigit() or int(position) < 1:
+            raise ValueError(f"Invalid grid position '{item}', expected format: VER=15")
+        grid[code.upper()] = int(position)
+    if len(set(grid.values())) != len(grid):
+        raise ValueError("Two drivers cannot share the same grid position.")
+    return grid
+
+
+def apply_grid(rows: pd.DataFrame, overrides: dict[str, int]) -> pd.DataFrame:
+    """Set the known grid positions; the other drivers fill the free slots in their current order."""
+    unknown = set(overrides) - set(rows["driver"])
+    if unknown:
+        raise ValueError(f"Unknown drivers: {', '.join(sorted(unknown))}")
+    if max(overrides.values(), default=1) > len(rows):
+        raise ValueError(f"Grid positions go from 1 to {len(rows)}.")
+    rows = rows.copy()
+    others = rows[~rows["driver"].isin(overrides)].sort_values("grid_position")["driver"]
+    free = [p for p in range(1, len(rows) + 1) if p not in overrides.values()]
+    rows["grid_position"] = rows["driver"].map({**overrides, **dict(zip(others, free))})
+    return rows
+
+
 def export_excel(sheets: dict[str, pd.DataFrame], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         for name, df in sheets.items():
             df.to_excel(writer, sheet_name=name, index=False)
     log.info("Excel written: %s (sheets: %s)", path, ", ".join(sheets))
- 
- 
-def print_predictions(top_win: pd.DataFrame, top_podium: pd.DataFrame, gp_name: str,
-                      importance: pd.DataFrame) -> None:
-    print(f"\n=== {gp_name} ===")
-    print("Favourites to win:")
-    for i, r in top_win.iterrows():
-        print(f"  {i + 1}. {r.driver:<4} ({r.team:<16}) {r.p_win:6.1%}"
-              f"   [90% CI {r.p_win_low:.0%} - {r.p_win_high:.0%}]")
-    print("Favourites for the podium:")
-    for i, r in top_podium.iterrows():
-        print(f"  {i + 1}. {r.driver:<4} ({r.team:<16}) {r.p_podium:6.1%}"
-              f"   [90% CI {r.p_podium_low:.0%} - {r.p_podium_high:.0%}]")
-    print("Most decisive parameters:")
-    for _, r in importance.head(8).iterrows():
+
+
+def print_predictions(predictions: pd.DataFrame, title: str, importance: pd.DataFrame) -> None:
+    print(f"\n=== {title} ===")
+    for label, col, n in (("Favourites to win", "p_win", 3), ("Favourites for the podium", "p_podium", 5)):
+        print(f"{label} [spread between models]:")
+        for i, r in enumerate(predictions.nlargest(n, col).to_dict("records"), start=1):
+            print(f"  {i}. {r['driver']:<4} ({r['team']:<16}) {r[col]:6.1%}"
+                  f"   [{r[col + '_low']:.0%} - {r[col + '_high']:.0%}]")
+    print("Main corrections to the baseline:")
+    for r in importance.head(8).itertuples():
         print(f"  {r.feature:<30} {r.importance:6.1%}")
- 
- 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="F1 extraction + prediction -> Excel")
+
+
+def print_metrics(metrics: pd.DataFrame) -> None:
+    print(f"\nBacktest on the last {metrics['n_races'].iloc[0]} races [95% CI of the difference]:")
+    for r in metrics.itertuples():
+        print(f"  {r.metric:<14} model {r.model:.3f}   baseline {r.baseline:.3f}"
+              f"   difference {r.difference:+.3f} [{r.difference_low:+.3f}, {r.difference_high:+.3f}]")
+
+
+def parse_args() -> argparse.Namespace:
     this_year = date.today().year
+    parser = argparse.ArgumentParser(description="Formula 1 win and podium probabilities")
     parser.add_argument("--years", type=int, nargs="+",
-                        default=list(range(this_year - 3, this_year + 1)),
-                        help="training seasons (the last one = season to predict)")
-    parser.add_argument("--rounds", type=int, nargs="+", default=None)
+                        default=list(range(this_year - N_PAST_SEASONS, this_year + 1)),
+                        help="seasons to load (the last one is the season to predict)")
+    parser.add_argument("--race", type=int, nargs=2, metavar=("YEAR", "ROUND"),
+                        help="replay a past race, using only the data available before it")
+    parser.add_argument("--before-quali", action="store_true", help="ignore qualifying")
+    parser.add_argument("--grid", nargs="+", default=[], metavar="CODE=POS",
+                        help="known grid positions after penalties, e.g. VER=15 HAM=20")
+    parser.add_argument("--backtest", type=int, default=N_BACKTEST_RACES, metavar="N",
+                        help="number of recent races used to evaluate the model (0 to skip)")
+    parser.add_argument("--live-timing", action="store_true",
+                        help="add weather and speed traps (needs F1_USERNAME and F1_PASSWORD)")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--no-wait", action="store_true",
-                        help="stop instead of waiting when the FastF1 rate limit is hit")
-    args = parser.parse_args()
- 
-    global WAIT_ON_RATE_LIMIT
-    WAIT_ON_RATE_LIMIT = not args.no_wait
- 
-    CACHE_DIR.mkdir(exist_ok=True)
-    ff1.Cache.enable_cache(str(CACHE_DIR))
- 
-    races = load_races(args.years, args.rounds)
+                        help="stop instead of waiting when the hourly API limit is reached")
+    return parser.parse_args()
+
+
+def run(args: argparse.Namespace) -> None:
+    today = date.today()
+    grid = parse_grid(args.grid)
+    if grid and args.before_quali:
+        raise ValueError("--grid and --before-quali cannot be used together.")
+
+    loader = DataLoader(CACHE_DIR, wait_on_rate_limit=not args.no_wait, live_timing=args.live_timing)
+    races = loader.load_completed(args.years, today)
     if not races:
-        log.error("No race loaded, nothing to export.")
-        raise SystemExit(1)
- 
+        raise DataError("No completed race in the requested seasons.")
+    results = build_dataset(races)
+
+    if args.race:
+        races, target = split_replay(races, *args.race)
+        if not races:
+            raise ValueError("No race before the one to replay: load earlier seasons.")
+    else:
+        target = loader.load_upcoming(max(args.years), today, races)
     dataset = build_dataset(races)
-    upcoming, has_quali = load_upcoming(max(args.years), races)
-    top_win, top_podium, predictions, metrics, importance = predict_next_race(
-        dataset, upcoming, has_quali)
- 
-    print_predictions(top_win, top_podium, f"{upcoming['track'].iloc[0]} {max(args.years)}", importance)
-    export_excel({
-        "results": dataset,
-        "races": build_races_table(races),
-        "predictions": predictions,
-        "model_metrics": metrics,
-        "feature_importance": importance,
-    }, args.output)
- 
- 
+    has_quali = not args.before_quali and (target is None or target.has_qualifying)
+
+    sheets = {"results": dataset, "races": build_races_table(races)}
+    if target is None:
+        log.warning("No upcoming race in the %d calendar: nothing to predict. "
+                    "Use --race YEAR ROUND to replay a past race.", max(args.years))
+    else:
+        if grid and not has_quali:
+            raise ValueError("--grid needs the qualifying results, which are not published yet.")
+        log.info("Predicting %s %d (%s qualifying)", target.gp_name, target.year,
+                 "after" if has_quali else "before")
+        upcoming = apply_grid(target.to_upcoming_rows(), grid) if grid else target.to_upcoming_rows()
+        predictions, importance = predict_race(dataset, upcoming, has_quali)
+        print_predictions(predictions, f"{target.gp_name} {target.year}", importance)
+        sheets.update(predictions=predictions, feature_importance=importance)
+        if args.race:
+            print(f"Actual winner: {target.winner()}")
+        else:
+            save_predictions(predictions, has_quali, ARCHIVE)
+
+    if args.backtest > 0:
+        by_race = walk_forward(dataset, has_quali, args.backtest)
+        metrics = summarize(by_race)
+        print_metrics(metrics)
+        sheets.update(model_metrics=metrics, backtest=by_race)
+    scores = score_predictions(ARCHIVE, results)
+    if not scores.empty:
+        sheets["track_record"] = scores
+    export_excel(sheets, args.output)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        run(parse_args())
+    except (DataError, ValueError) as exc:
+        log.error("%s", exc)
+        raise SystemExit(1) from None
+
+
 if __name__ == "__main__":
     main()
- 
